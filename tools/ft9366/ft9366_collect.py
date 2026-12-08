@@ -41,6 +41,7 @@ CMD_READ_9881 = bytes.fromhex("04fb98810001")
 class Sensor:
     def __init__(self, seq):
         self.seq = seq
+        self.saved = {}                     # "save:N" slots of run()
         self.dev = usb.core.find(idVendor=VID, idProduct=PID)
         if self.dev is None:
             sys.exit("No 2808:a658 device (still passed through to a VM/container?)")
@@ -62,13 +63,46 @@ class Sensor:
         return b""
 
     def run(self, name):
-        reply = b""
-        for out_hex, inlen, _expect, gap in self.seq[name]:
+        """Replay a sequence; returns the last reply received in it.
+        An optional fifth field makes a register write depend on the
+        device, as in ft9366_seq.h: "writeback", "set", "clear" use the
+        reply to the command right before; "save:N"/"restore:N" keep and
+        write back a read value."""
+        reply = b""                         # last reply in the sequence
+        prev = b""                          # reply to the previous command
+        self.saved = {}                     # slots are per sequence
+        for cmd in self.seq[name]:
+            out_hex, inlen, _expect, gap = cmd[:4]
+            op = cmd[4] if len(cmd) > 4 else ""
             if gap:
                 time.sleep(gap)
-            r = self.xfer(bytes.fromhex(out_hex), inlen)
+            out = bytearray.fromhex(out_hex)
+            if op and not op.startswith("save:"):
+                if op.startswith("restore:"):
+                    slot = int(op.split(":")[1])
+                    if slot not in self.saved:
+                        raise RuntimeError(f"{name}: '{op}' without a 'save:{slot}' before")
+                    v = self.saved[slot]
+                else:
+                    if len(prev) < 2:
+                        raise RuntimeError(f"{name}: '{op}' without a preceding read")
+                    v = int.from_bytes(prev[:2], "big")
+                    operand = int.from_bytes(out[-2:], "big")
+                    if op == "set":
+                        v |= operand
+                    elif op == "clear":
+                        v &= ~operand & 0xFFFF
+                    elif op != "writeback":
+                        raise ValueError(f"{name}: unknown op '{op}'")
+                out[-2:] = v.to_bytes(2, "big")
+            r = self.xfer(bytes(out), inlen)
+            prev = r if inlen else b""
             if inlen:
                 reply = r
+            if op.startswith("save:"):
+                if len(r) < 2:
+                    raise RuntimeError(f"{name}: no value to save")
+                self.saved[int(op.split(":")[1])] = int.from_bytes(r[:2], "big")
         return reply
 
     def read_image(self):
@@ -149,6 +183,7 @@ def main():
     meta = dict(finger=a.finger, started=stamp, width=W, height=H, bits=12,
                 bg=[], images=[])
     try:
+        s.run("init")
         s.run("wake")
         if s.xfer(CMD_READ_ID, 2) != b"\x93\x62":
             sys.exit("Unexpected chip ID")

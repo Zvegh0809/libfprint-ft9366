@@ -60,7 +60,12 @@
  * rests on it, the sensor returns all-zero frames after the first one, so
  * frames below BG_VALID_MIN are never valid. Calibration is retried up to
  * BG_RETRIES times; then a valid but lower level is accepted (a genuine
- * baseline shift, e.g. temperature), while no valid frame fails activation. */
+ * baseline shift, e.g. temperature), while no valid frame fails activation.
+ * A try that saw only empty frames sends the cold-start init again (a finger
+ * resting during calibration leaves the sensor returning empty frames until
+ * then). With a finger resting all along, tries then alternate between a
+ * finger frame and empty ones, so once any try saw empty frames a lower
+ * level is not accepted as a baseline shift but fails activation too. */
 #define BG_FINGER_DROP    150
 #define BG_VALID_MIN      1000
 #define BG_RETRIES        20
@@ -103,6 +108,8 @@ struct _FpiDeviceFt9366
 
   guint8           reply[16];
   gsize            reply_len;
+  guint16          saved[FT9366_SAVE_SLOTS];  /* FT9366_OP_SAVE/RESTORE */
+  guint            saved_mask;
 
   /* allocated separately: GObject instances are limited to 64 KiB */
   guint8          *raw;         /* RAW_LEN bytes */
@@ -114,9 +121,12 @@ struct _FpiDeviceFt9366
   guint32          bg_means[BG_FRAMES];
   guint            bg_count;
   guint            bg_retries;
+  gboolean         bg_saw_empty;  /* a calibration try saw only empty frames */
   guint32          bg_ref_mean;   /* last accepted calibration, 0 = none */
   gboolean         have_bg;
   GError          *act_error;     /* activation aborted: reported after sleep */
+
+  guint16          poll_last;     /* finger-on poll: last reply, for the log */
 
   /* task SSM results, reported from the done callback */
   gboolean         finger_on;
@@ -228,6 +238,73 @@ enum seq_states {
   SEQ_NUM_STATES,
 };
 
+/* Copy @c into @buf and, for a dependent write, put the value derived from
+ * the previous reply or a saved slot into its last two bytes. */
+static gboolean
+seq_build_cmd (FpiDeviceFt9366 *self, const Ft9366Cmd *c, guint8 *buf,
+               GError **error)
+{
+  guint16 operand, v;
+
+  g_assert (c->len <= sizeof (c->data));
+  memcpy (buf, c->data, c->len);
+  if (c->op == FT9366_OP_NONE || c->op == FT9366_OP_SAVE)
+    return TRUE;
+
+  /* a table error, not a device error */
+  g_assert (c->len >= 2);
+  operand = (c->data[c->len - 2] << 8) | c->data[c->len - 1];
+
+  if (c->op == FT9366_OP_RESTORE)
+    {
+      g_assert (c->slot < FT9366_SAVE_SLOTS);
+      if (!(self->saved_mask & (1u << c->slot)))
+        {
+          g_propagate_error (error,
+                             fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                       "No saved register value to restore"));
+          return FALSE;
+        }
+      v = self->saved[c->slot];
+    }
+  else
+    {
+      /* Only the reply to the command right before may be used: the
+       * table must put the read there (a stale value from an earlier read
+       * must not leak in). self->reply itself is kept as it is, since
+       * callers read the last reply of a sequence after it ends. */
+      g_assert (self->seq_pos > 0 && self->seq[self->seq_pos - 1].inlen > 0);
+      if (self->reply_len < 2)
+        {
+          g_propagate_error (error,
+                             fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                       "No register value read before a dependent write"));
+          return FALSE;
+        }
+      v = reply_word (self, 0);
+      switch (c->op)
+        {
+        case FT9366_OP_WRITEBACK:
+          break;
+
+        case FT9366_OP_SET_BITS:
+          v |= operand;
+          break;
+
+        case FT9366_OP_CLEAR_BITS:
+          v &= ~operand;
+          break;
+
+        default:
+          g_assert_not_reached ();
+        }
+    }
+
+  buf[c->len - 2] = v >> 8;
+  buf[c->len - 1] = v & 0xff;
+  return TRUE;
+}
+
 static void
 seq_run_state (FpiSsm *ssm, FpDevice *dev)
 {
@@ -251,7 +328,17 @@ seq_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case SEQ_SEND:
-      send_bytes (ssm, dev, c->data, c->len);
+      {
+        guint8 buf[sizeof (c->data)];
+        GError *error = NULL;
+
+        if (!seq_build_cmd (self, c, buf, &error))
+          {
+            fpi_ssm_mark_failed (ssm, error);
+            return;
+          }
+        send_bytes (ssm, dev, buf, c->len);
+      }
       break;
 
     case SEQ_RECV:
@@ -262,6 +349,19 @@ seq_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case SEQ_ADVANCE:
+      if (c->op == FT9366_OP_SAVE)
+        {
+          g_assert (c->slot < FT9366_SAVE_SLOTS);
+          if (self->reply_len < 2)
+            {
+              fpi_ssm_mark_failed (ssm,
+                                   fpi_device_error_new_msg (FP_DEVICE_ERROR_PROTO,
+                                                             "No register value to save"));
+              return;
+            }
+          self->saved[c->slot] = reply_word (self, 0);
+          self->saved_mask |= 1u << c->slot;
+        }
       self->seq_pos++;
       fpi_ssm_jump_to_state (ssm, SEQ_DELAY);
       break;
@@ -274,16 +374,22 @@ seq_run_state (FpiSsm *ssm, FpDevice *dev)
 #define run_seq(parent, dev, table) \
   run_seq_n ((parent), (dev), (table), G_N_ELEMENTS (table))
 
-static void
-run_seq_n (FpiSsm *parent, FpDevice *dev, const Ft9366Cmd *table, gsize n)
+static FpiSsm *
+seq_new (FpDevice *dev, const Ft9366Cmd *table, gsize n)
 {
   FpiDeviceFt9366 *self = FPI_DEVICE_FT9366 (dev);
-  FpiSsm *child = fpi_ssm_new (dev, seq_run_state, SEQ_NUM_STATES);
 
   self->seq = table;
   self->seq_len = n;
   self->seq_pos = 0;
-  fpi_ssm_start_subsm (parent, child);
+  self->saved_mask = 0;
+  return fpi_ssm_new (dev, seq_run_state, SEQ_NUM_STATES);
+}
+
+static void
+run_seq_n (FpiSsm *parent, FpDevice *dev, const Ft9366Cmd *table, gsize n)
+{
+  fpi_ssm_start_subsm (parent, seq_new (dev, table, n));
 }
 
 /* ------------------------------------------------------------------ */
@@ -465,7 +571,7 @@ start_task (FpiDeviceFt9366 *self, FpiSsmHandlerCallback handler, int nstates)
 }
 
 /* ------------------------------------------------------------------ */
-/* Open: wake up + chip ID check                                       */
+/* Open: wake up + chip ID check + cold-start init                     */
 /* ------------------------------------------------------------------ */
 
 enum open_states {
@@ -473,6 +579,7 @@ enum open_states {
   OPEN_ID_SEND,
   OPEN_ID_RECV,
   OPEN_ID_CHECK,
+  OPEN_INIT,
   OPEN_SLEEP,
   OPEN_NUM_STATES,
 };
@@ -507,6 +614,15 @@ open_run_state (FpiSsm *ssm, FpDevice *dev)
         }
       fp_dbg ("chip id 0x%04x", CHIP_ID);
       fpi_ssm_next_state (ssm);
+      break;
+
+    case OPEN_INIT:
+      /* as the Windows driver does on device start: a sensor that lost
+       * this state (e.g. after a full power loss) only returns empty
+       * frames, however often it is woken. Sent on every open (91 commands,
+       * 121 transfers, about 130 ms): detecting the lost state first would
+       * need a capture, and a needless init does no harm. */
+      run_seq (ssm, dev, ft9366_seq_init);
       break;
 
     case OPEN_SLEEP:
@@ -582,8 +698,25 @@ enum act_states {
   ACT_LOOP,
   ACT_ABORT_SLEEP,
   ACT_ABORT,
+  ACT_REINIT,
   ACT_NUM_STATES,
 };
+
+static void
+act_reinit_done (FpiSsm *child, FpDevice *dev, GError *error)
+{
+  FpiDeviceFt9366 *self = FPI_DEVICE_FT9366 (dev);
+  FpiSsm *parent = fpi_ssm_get_data (child);
+
+  if (error)
+    {
+      g_clear_error (&self->act_error);
+      self->act_error = error;
+      fpi_ssm_jump_to_state (parent, ACT_ABORT_SLEEP);
+      return;
+    }
+  fpi_ssm_jump_to_state (parent, ACT_WAKE);
+}
 
 static void
 act_run_state (FpiSsm *ssm, FpDevice *dev)
@@ -634,14 +767,26 @@ act_run_state (FpiSsm *ssm, FpDevice *dev)
         }
       else if (bg_finger_suspected (self) && self->bg_retries < BG_RETRIES)
         {
+          /* All-zero frames: a finger on the sensor during calibration
+           * leaves it in the state that only the cold-start init ends,
+           * even after the finger is lifted. Re-init and wake before the
+           * next try; otherwise just capture again. */
+          gboolean reinit = bg_max_mean (self) < BG_VALID_MIN;
+
+          self->bg_saw_empty |= reinit;
           self->bg_retries++;
-          fp_info ("background mean %u: finger on the sensor? retrying (%u/%u)",
-                   bg_max_mean (self), self->bg_retries, BG_RETRIES);
+          fp_info ("background mean %u: finger on the sensor? retrying (%u/%u)%s",
+                   bg_max_mean (self), self->bg_retries, BG_RETRIES,
+                   reinit ? ", re-init" : "");
           bg_reset (self);
-          fpi_ssm_jump_to_state_delayed (ssm, ACT_PREP, BG_RETRY_MS);
+          fpi_ssm_jump_to_state_delayed (ssm, reinit ? ACT_REINIT : ACT_PREP,
+                                         BG_RETRY_MS);
         }
-      else if (bg_max_mean (self) < BG_VALID_MIN)
+      else if (bg_max_mean (self) < BG_VALID_MIN ||
+               (self->bg_saw_empty && bg_finger_suspected (self)))
         {
+          /* no valid frame, or a finger still resting after empty frames:
+           * the level is not a baseline shift, do not calibrate on it */
           bg_reset (self);
           self->act_error = fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL,
                                                       "Finger on the sensor during calibration; lift it and try again");
@@ -661,6 +806,17 @@ act_run_state (FpiSsm *ssm, FpDevice *dev)
 
     case ACT_ABORT:
       fpi_ssm_mark_failed (ssm, g_steal_pointer (&self->act_error));
+      break;
+
+    case ACT_REINIT:
+      {
+        /* not a sub-SSM: if the init fails, the sensor is still put back
+         * to sleep, as on the other abort paths */
+        FpiSsm *child = seq_new (dev, ft9366_seq_init, G_N_ELEMENTS (ft9366_seq_init));
+
+        fpi_ssm_set_data (child, ssm, NULL);
+        fpi_ssm_start (child, act_reinit_done);
+      }
       break;
 
     default:
@@ -691,6 +847,7 @@ dev_activate (FpImageDevice *dev)
   self->deactivating = FALSE;
   self->finger_on = self->finger_off = FALSE;
   self->bg_retries = 0;
+  self->bg_saw_empty = FALSE;
   clear_pending_img (self);
   bg_reset (self);
 
@@ -718,6 +875,7 @@ fon_run_state (FpiSsm *ssm, FpDevice *dev)
   switch (fpi_ssm_get_cur_state (ssm))
     {
     case FON_ARM:
+      self->poll_last = 0xffff;
       run_seq (ssm, dev, ft9366_seq_arm);
       break;
 
@@ -735,6 +893,12 @@ fon_run_state (FpiSsm *ssm, FpDevice *dev)
       break;
 
     case FON_POLL_CHECK:
+      if (reply_word (self, 0) != self->poll_last)
+        {
+          self->poll_last = reply_word (self, 0);
+          fp_dbg ("finger-on poll: reply 0x%04x (%zu bytes)",
+                  self->poll_last, self->reply_len);
+        }
       if (reply_word (self, 0) == CHIP_ID)
         {
           fp_dbg ("finger detected");

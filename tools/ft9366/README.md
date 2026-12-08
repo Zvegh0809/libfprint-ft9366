@@ -160,24 +160,82 @@ Please report security problems privately, as described in
 
 ## Known issues
 
-- If a finger rests on the sensor when it activates, calibration waits up to
-  about 10 seconds for it to be lifted, then fails with an error (just try
-  again, or cancel). Keep the sensor clear when starting.
+- If a finger rests on the sensor when it activates, calibration retries for
+  about 13 seconds, waiting for it to be lifted, then fails with an error
+  (just try again, or cancel). Keep the sensor clear when starting. A finger
+  resting there makes the sensor return all-zero frames until it gets the
+  cold-start init again, so the retries re-send it; if any retry saw such
+  frames, a finger still on the sensor at the end fails activation rather
+  than being taken as the background.
+- The sensor needs a cold-start init (`ft9366_seq_init`), which the driver
+  sends on every open. Older builds of this driver did not: after a full
+  power loss (or a finger during calibration) the chip ID still read fine
+  but every frame was all zeros, and verification failed with "Finger on the
+  sensor during calibration" although nothing touched it.
+  `sudo python3 tools/ft9366/ft9366_diag.py` shows this state (all-zero
+  frames, finger level stuck near `0x00a0`); `--init` sends the init first.
+- The init was recorded once, from a sensor the Windows driver had already
+  initialised. Where Windows reads a register before writing it, how the
+  written value depends on the read one (bits set or cleared, a value saved
+  and restored, written back unchanged) is inferred from that recording;
+  a recording from a cold sensor would confirm it.
 
 ## Development tools
 
 | File | Purpose |
 |---|---|
 | `ft9366_collect.py` | Capture raw images per finger for matcher development |
+| `ft9366_diag.py` | Sensor health check: frame statistics and finger level only, **no images** |
+| `ft9366_scrub_capture.py` | Replace the finger frames of a umockdev recording with a stripe pattern (fail-closed) |
 | `ftm_eval.c` | FRR/FAR of the matcher on the collected images (build line in the file header) |
 | `test_crypt.c`, `test_hooks.c` | Tests for template encryption and the driver hooks |
-| `ft9366_seq.json` | Command sequences recorded from the Windows driver (used by `ft9366_collect.py`) |
+| `test_seq_ops.py` | Offline test: `ft9366_seq.h` matches `ft9366_seq.json`, and the init replays the Windows driver byte for byte |
+| `ft9366_seq.json` | The command tables of `ft9366_seq.h` for the Python tools; an optional fifth field per command gives the dependent-write op (`writeback`, `set`, `clear`, `save:N`, `restore:N`) |
 | `ft9366-setup-key.sh` | Create the template key and the fprintd drop-in |
 | `aur/` | The `libfprint-ft9366-git` PKGBUILD |
 
-`tests/ft9366/` holds the umockdev test (`meson test -C build ft9366`): a
-real recording of the protocol in which the one finger frame was replaced
-with a generated stripe pattern, so no fingerprint is published.
+Change `ft9366_seq.h` and `ft9366_seq.json` together, and run
+`python3 tools/ft9366/test_seq_ops.py` afterwards.
+
+`tests/ft9366/` holds the umockdev test (`meson test -C build ft9366`; here
+and below, `build` is your build directory): a real recording of the
+protocol in which the one finger frame was replaced with a generated stripe
+pattern, so no fingerprint is published.
+
+Any change to the command sequences breaks the replay, so the recording has
+to be made again:
+
+```sh
+sudo modprobe usbmon
+# keep fprintd off: "systemctl stop" is not enough, sudo's PAM module
+# would start it again and it would hold the sensor ("Resource busy")
+sudo systemctl mask --runtime --now fprintd
+cd build && sudo tests/create-driver-test.py --test capture ft9366 && cd ..
+python3 tools/ft9366/ft9366_scrub_capture.py tests/ft9366/capture.pcapng
+# it deletes the capture.png made from the real image; run the command it
+# prints to regenerate it from the scrubbed recording, then:
+sudo rm -f /tmp/capture.pcapng-unfiltered.pcapng
+meson test -C build ft9366
+sudo systemctl unmask --runtime fprintd && sudo systemctl start fprintd
+```
+
+- **Timing:** do not touch the sensor until the tool prints "please swipe or
+  press your finger", then wait about 2 seconds (calibration runs first) and
+  press the fingertip firmly for 2-3 seconds. The side of a finger is often
+  not detected. The scrub tool replaces the frame anyway, and refuses (writing
+  nothing) if the sensor was touched during calibration or the touch was too
+  light to tell apart from an empty sensor.
+- If you interrupt `create-driver-test.py` with Ctrl+C, its `capture.py`
+  child keeps running and holds the sensor: `sudo pkill -f tests/capture.py`.
+- `create-driver-test.py` leaves the unfiltered capture, real image
+  included, in `/tmp/capture.pcapng-unfiltered.pcapng`: the commands above
+  delete it. Check `git diff --stat tests/ft9366` before committing: only
+  `device`, `capture.pcapng` and `capture.png` may change.
+
+The cold-start init changes the sensor's operating point slightly (the
+empty-sensor mean was 30-45 counts higher in tests). Images collected with
+`ft9366_collect.py` before the init was added were taken without it:
+collect a new set before retuning `MATCH_THRESHOLD` with `ftm_eval`.
 
 The data tools save **real fingerprint images** (by default under
 `~/ft9366/data`). Never commit them, and delete them when you are done.
