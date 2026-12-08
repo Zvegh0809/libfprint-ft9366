@@ -83,14 +83,21 @@ test_emulation_lib = shared_library('fprint-test-emulation',
     install_dir: installed_tests_execdir,
 )
 
-# Paths where the test-emulation helper may be loaded via dlopen
+# Paths where the test-emulation helper may be loaded via dlopen. A package
+# build turns the build-tree path off (-Demulation-builddir=false): it would
+# be embedded in the library, and the helper found there (a directory the
+# builder can write to) enables emulation mode, in which drivers may skip
+# checks. The installed path then appears twice, which is harmless; without
+# installed tests no helper is installed there, so emulation stays off.
+emulation_helper_installdir = libexecdir / 'installed-tests' / versioned_libname
 test_emulation = configuration_data()
 test_emulation.set_quoted('FPI_EMULATION_ENV_VAR',
   fp_device_emulation_env_var)
 test_emulation.set_quoted('FPI_EMULATION_HELPER_BUILDDIR',
-  meson.project_build_root() / 'tests')
+  get_option('emulation-builddir') ?
+    meson.project_build_root() / 'tests' : emulation_helper_installdir)
 test_emulation.set_quoted('FPI_EMULATION_HELPER_INSTALLDIR',
-  libexecdir / 'installed-tests' / versioned_libname)
+  emulation_helper_installdir)
 test_emulation.set_quoted('FPI_EMULATION_HELPER_MODULE',
   fs.name(test_emulation_lib.full_path()))
 configure_file(output: 'fpi-test-emulation.h', configuration: test_emulation)

@@ -34,3 +34,7 @@ option('installed-tests',
        description: 'Whether to install the installed tests',
        type: 'boolean',
        value: true)
+option('emulation-builddir',
+       description: 'Let the library load the test-emulation helper from the build tree (needed by meson test); disable for packages, which would otherwise carry the build path and could have emulation mode enabled from it',
+       type: 'boolean',
+       value: true)

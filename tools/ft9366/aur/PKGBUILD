@@ -26,13 +26,15 @@ pkgver() {
 }
 
 build() {
-  # keep build paths out of the binary (glib assertions embed __FILE__)
+  # keep build paths out of the binary: glib assertions embed __FILE__, and
+  # -D emulation-builddir=false drops the test-emulation helper's build path
   export CFLAGS+=" -ffile-prefix-map=$srcdir=."
   # FT9366_DEVEL is deliberately not set: release builds cannot dump images
   arch-meson libfprint build \
     -D doc=false \
     -D gtk-examples=false \
     -D installed-tests=false \
+    -D emulation-builddir=false \
     -D drivers=default
   meson compile -C build
 }
